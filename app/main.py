@@ -8,7 +8,9 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 from fastapi import Depends, FastAPI, HTTPException
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, Response
+import base64
+import binascii
 from fastapi.security import HTTPBasic, HTTPBasicCredentials
 from pydantic import BaseModel, Field, field_validator
 
@@ -211,3 +213,83 @@ def mark_sold(item_id: int):
 def get_events():
     with database() as db:
         return [dict(x) for x in db.execute("SELECT * FROM events ORDER BY id DESC LIMIT 50")]
+
+class DraftInput(BaseModel):
+    brand: str = Field(default="", max_length=100)
+    size: str = Field(default="", max_length=100)
+    condition: str = Field(default="", max_length=100)
+    category: str = Field(default="", max_length=150)
+    title: str = Field(default="", max_length=200)
+    description: str = Field(default="", max_length=5000)
+    price_pence: int = Field(ge=0, le=100000000)
+
+@app.on_event("startup")
+def draft_schema():
+    with database() as db:
+        db.executescript("""
+        CREATE TABLE IF NOT EXISTS marketplace_drafts (
+          item_id INTEGER REFERENCES items(id), marketplace TEXT,
+          brand TEXT, size TEXT, condition TEXT, category TEXT,
+          title TEXT, description TEXT, price_pence INTEGER,
+          PRIMARY KEY(item_id, marketplace)
+        );
+        CREATE TABLE IF NOT EXISTS photos (
+          id INTEGER PRIMARY KEY, item_id INTEGER REFERENCES items(id),
+          mime TEXT NOT NULL, data BLOB NOT NULL
+        );
+        """)
+
+@app.get("/prepare", dependencies=[Depends(auth)])
+def prepare_page():
+    return FileResponse(Path(__file__).resolve().parent / "prepare.html")
+
+@app.get("/api/items/{item_id}/prepare", dependencies=[Depends(auth)])
+def prepare_data(item_id: int):
+    with database() as db:
+        item = dict(get_item(db,item_id))
+        return {"item":item,"drafts":[dict(x) for x in db.execute("SELECT * FROM marketplace_drafts WHERE item_id=?", (item_id,))],"photos":[x[0] for x in db.execute("SELECT id FROM photos WHERE item_id=?", (item_id,))]}
+
+@app.put("/api/items/{item_id}/drafts/{marketplace}", dependencies=[Depends(auth)])
+def save_draft(item_id: int, marketplace: str, data: DraftInput):
+    if marketplace not in {"vinted","depop"}:
+        raise HTTPException(422,"Unsupported marketplace")
+    with database() as db:
+        if get_item(db,item_id)["status"] == "sold":
+            raise HTTPException(409,"Item sold")
+        db.execute("INSERT OR REPLACE INTO marketplace_drafts VALUES (?,?,?,?,?,?,?,?,?)",(item_id,marketplace,data.brand,data.size,data.condition,data.category,data.title,data.description,data.price_pence))
+    return {"saved":True}
+
+class PhotoInput(BaseModel):
+    data: str = Field(max_length=7000000)
+
+@app.post("/api/items/{item_id}/photos", dependencies=[Depends(auth)])
+def add_photo(item_id: int, payload: PhotoInput):
+    try:
+        data = base64.b64decode(payload.data, validate=True)
+    except (ValueError,binascii.Error):
+        raise HTTPException(422,"Invalid photo")
+    mime = "image/jpeg" if data.startswith(b"\xff\xd8\xff") else "image/png" if data.startswith(b"\x89PNG\r\n\x1a\n") else None
+    if not mime or len(data)>5000000:
+        raise HTTPException(422,"Use JPEG or PNG up to 5 MB")
+    with database() as db:
+        db.execute("BEGIN IMMEDIATE")
+        get_item(db,item_id)
+        if db.execute("SELECT COUNT(*) FROM photos WHERE item_id=?",(item_id,)).fetchone()[0]>=10:
+            raise HTTPException(409,"Maximum 10 photos")
+        cur=db.execute("INSERT INTO photos(item_id,mime,data) VALUES (?,?,?)",(item_id,mime,data))
+        db.execute("COMMIT")
+        return {"id":cur.lastrowid}
+
+@app.get("/api/photos/{photo_id}", dependencies=[Depends(auth)])
+def photo(photo_id: int):
+    with database() as db:
+        row=db.execute("SELECT mime,data FROM photos WHERE id=?",(photo_id,)).fetchone()
+        if not row:
+            raise HTTPException(404,"Photo not found")
+        return Response(row["data"],media_type=row["mime"],headers={"X-Content-Type-Options":"nosniff","Cache-Control":"no-store"})
+
+@app.delete("/api/photos/{photo_id}", dependencies=[Depends(auth)])
+def delete_photo(photo_id: int):
+    with database() as db:
+        db.execute("DELETE FROM photos WHERE id=?",(photo_id,))
+    return {"deleted":True}
